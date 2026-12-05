@@ -42,5 +42,12 @@ Install from the repo: `pip install ./xeno_py` (needs numpy for the tensor API).
 Benchmark (bit-exactness is asserted, ratio is compared to zlib -9 and lzma):
 
 ```powershell
-python xeno_py/benchmarks/bench.py
+python benchmarks/bench.py
 ```
+
+Re-verified here (Python 3.10.4, numpy 2.2.6, Windows): `python -m pytest tests -q`
+gives **9 passed**, and the benchmark reproduces the README ratios exactly
+(gaussian XENO 66.17%, v7 75.13%, zlib-9 79.46%, lzma 71.76%; uniform random
+100.05% vs v7 216.21%), every roundtrip `bit-exact`. The `proof.png` row is
+skipped because that file is not in this checkout (the benchmark used to crash
+on it).
