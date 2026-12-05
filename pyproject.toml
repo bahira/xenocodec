@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xenocodec"
+dynamic = ["version"]
+description = "XENO lossless compression for AI weights: BF16 at ~75%, bit-exact, 100 GB/s-class SIMD decode"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "Romain Abdel-Aal" }]
+classifiers = ["Programming Language :: Python :: 3", "Topic :: System :: Archiving :: Compression"]
+
+[project.optional-dependencies]
+numpy = ["numpy"]
+dev = ["numpy", "pytest"]
+
+[tool.setuptools]
+packages = ["xeno_py"]
+
+[tool.setuptools.dynamic]
+version = { attr = "xeno_py.__version__" }
+
+[tool.setuptools.package-data]
+xeno_py = ["*.dll", "*.so", "*.h"]
