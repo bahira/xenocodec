@@ -16,9 +16,23 @@ def test_v7_roundtrip_bitexact():
     rng = np.random.default_rng(7)
     n = 16384 * 5
     x = (rng.integers(100, 135, n) << 7 | (np.arange(n) & 127)).astype(np.uint16)
-    payload, off = compress_bf16(x)
-    y = decompress_bf16(payload, off, n)
+    payload, off = xeno_py.compress_bf16_v7(x)
+    y = xeno_py.decompress_bf16_v7(payload, off, n)
     assert (y == x).all()
+
+def test_best_beats_v7_on_weights_and_never_expands():
+    rng = np.random.default_rng(11)
+    n = 16384 * 8
+    gauss = (rng.standard_normal(n) * 0.02).astype(np.float32)
+    w = f32_to_bf16(gauss)
+    pb, ob = compress_bf16(w)
+    p7, o7 = xeno_py.compress_bf16_v7(w)
+    assert (decompress_bf16(pb, ob, n) == w).all()
+    assert len(pb) + len(ob) < len(p7) + len(o7)          # entropy-coded exponent stream wins
+    noise = rng.integers(0, 1 << 16, n, dtype=np.uint16)
+    pn, on = compress_bf16(noise)
+    assert (decompress_bf16(pn, on, n) == noise).all()
+    assert len(pn) + len(on) <= noise.nbytes + 8 * (n // 16384) + 64   # raw escape: no 2x expansion
 
 def test_v7_shaped_compresses():
     n = 16384 * 5
@@ -64,7 +78,7 @@ def test_vectordb_top1_exact(tmp_path="db.xn16"):
     os.unlink(tmp_path)
 
 def test_public_api():
-    assert xeno_py.__version__ == "0.3.0"
+    assert xeno_py.__version__ == "0.4.0"
     assert callable(xeno_py.save) and callable(xeno_py.load)
 
 def test_bundled_header_matches_core():
@@ -77,7 +91,7 @@ def test_bundled_header_matches_core():
 
 if __name__ == "__main__":
     for f in [test_bf16_roundtrip_rne, test_v7_roundtrip_bitexact, test_v7_shaped_compresses, test_odd_size_padded,
-              lambda: test_tensor_file_roundtrip(), lambda: test_vectordb_top1_exact(), test_public_api,
-              test_bundled_header_matches_core]:
+              lambda: test_tensor_file_roundtrip(), lambda: test_vectordb_top1_exact(), test_best_beats_v7_on_weights_and_never_expands,
+              test_public_api, test_bundled_header_matches_core]:
         f(); print("OK", f.__name__ if hasattr(f, "__name__") else f)
     print("ALL xeno_py TESTS PASS")

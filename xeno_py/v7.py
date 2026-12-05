@@ -42,13 +42,16 @@ def load():
     lib.xeno_compress_bf16.restype = ctypes.c_size_t
     lib.xeno_decompress_bf16.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
     lib.xeno_decompress_bf16.restype = None
+    lib.xeno_compress_bf16_best.argtypes = lib.xeno_compress_bf16.argtypes
+    lib.xeno_compress_bf16_best.restype = ctypes.c_size_t
+    lib.xeno_decompress_bf16_best.argtypes = lib.xeno_decompress_bf16.argtypes
+    lib.xeno_decompress_bf16_best.restype = None
     return lib
 
 lib = load()
 BLK = 16384
 
-def compress_bf16(w):
-    """Compress a uint16 BF16 array (n multiple of 16384, padded by callers). -> (bytes, offsets)"""
+def _compress(w, fn):
     import numpy as np
     w = np.ascontiguousarray(w, dtype=np.uint16)
     n = w.size
@@ -56,14 +59,28 @@ def compress_bf16(w):
     nblk = n // BLK
     off = np.zeros(nblk, dtype=np.uint64 if ctypes.sizeof(ctypes.c_size_t) == 8 else np.uint32)
     out = np.empty(nblk * (24 + BLK // 2 + BLK * 4) + 64, dtype=np.uint8)
-    csz = int(lib.xeno_compress_bf16(w.ctypes.data, n, out.ctypes.data, off.ctypes.data))
+    csz = int(fn(w.ctypes.data, n, out.ctypes.data, off.ctypes.data))
     return out[:csz].copy(), off[: nblk].astype(np.uint64).tobytes()
 
-def decompress_bf16(payload, off_bytes, n):
-    """Inverse of compress_bf16. n = original element count."""
+def _decompress(payload, off_bytes, n, fn):
     import numpy as np
     nblk = len(off_bytes) // 8
     off = np.frombuffer(off_bytes, dtype=np.uint64)
     out = np.empty(nblk * BLK, dtype=np.uint16)
-    lib.xeno_decompress_bf16(payload.ctypes.data, off.ctypes.data, nblk * BLK, out.ctypes.data)
+    fn(payload.ctypes.data, off.ctypes.data, nblk * BLK, out.ctypes.data)
     return out[:n]
+
+def compress_bf16(w):
+    """Compress a uint16 BF16 array. Per block picks v7, entropy-coded or raw. -> (bytes, offsets)"""
+    return _compress(w, lib.xeno_compress_bf16_best)
+
+def decompress_bf16(payload, off_bytes, n):
+    """Inverse of compress_bf16. n = original element count."""
+    return _decompress(payload, off_bytes, n, lib.xeno_decompress_bf16_best)
+
+def compress_bf16_v7(w):
+    """Fixed-format v7 (4-bit exponent codes), kept for format comparison."""
+    return _compress(w, lib.xeno_compress_bf16)
+
+def decompress_bf16_v7(payload, off_bytes, n):
+    return _decompress(payload, off_bytes, n, lib.xeno_decompress_bf16)

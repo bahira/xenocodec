@@ -8,7 +8,7 @@ import os, sys, time, zlib, lzma
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from xeno_py import compress_bf16, decompress_bf16
+from xeno_py import compress_bf16, decompress_bf16, compress_bf16_v7
 from xeno_py.bf16 import f32_to_bf16
 
 N = 16384 * 64  # 1 Mi uint16 = 2 MiB, a multiple of the 16384 block
@@ -43,10 +43,12 @@ def row(name, w):
     exact = (back == w).all()
     raw = w.tobytes()
     xeno = (payload.size + len(off)) / len(raw)
+    p7, o7 = compress_bf16_v7(w)
+    v7 = (p7.size + len(o7)) / len(raw)
     z = len(zlib.compress(raw, 9)) / len(raw)
     l = len(lzma.compress(raw)) / len(raw)
-    print(f"{name:<24} exact={str(bool(exact)):<5} XENO={xeno:6.2%}  zlib-9={z:6.2%}  lzma={l:6.2%}"
-          f"  enc={n*2/te/1e6:6.0f} MB/s dec={n*2/td/1e6:6.0f} MB/s")
+    print(f"{name:<22} exact={str(bool(exact)):<5} XENO={xeno:6.2%}  v7={v7:6.2%}  zlib-9={z:6.2%}  lzma={l:6.2%}"
+          f"  enc={n*2/te/1e6:5.0f} MB/s dec={n*2/td/1e6:5.0f} MB/s")
     return bool(exact)
 
 print(f"XENO v7 BF16 benchmark, n={N} uint16 ({N*2>>20} MiB), best of 3\n")

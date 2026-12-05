@@ -2,13 +2,13 @@
 
 PyPI distribution: **`xenocodec`** (`pip install xenocodec`, then `import xeno_py`).
 
-Python bindings for the XENO v7 BF16 codec (`core/xeno_cross.h`), plus a small
+Python bindings for the XENO BF16 codec (`core/xeno_cross.h`), plus a small
 compressed tensor container and a vector index.
 
 ```python
 import numpy as np, xeno_py
 w = np.random.randn(16384 * 4).astype(np.float32)   # any float32 tensor
-xeno_py.save("w.xn16", w)                            # BF16 + XENO v7, bit-exact
+xeno_py.save("w.xn16", w)                            # BF16 + XENO, bit-exact
 back = xeno_py.load("w.xn16")                        # float32 (BF16 projection)
 ```
 
@@ -19,13 +19,16 @@ What it is, honestly:
 - `save` / `load` convert float32 to BF16 first (round-to-nearest-even), so a
   float32 tensor comes back as its BF16 projection, not bit-identical float32.
   That projection is the only loss, and it is the same bijection the C core uses.
-- The ratio (~75% of raw BF16 on weight-like data) depends on the exponent
-  distribution; random uniform BF16 compresses poorly, as it should.
-- Measured here (2 MiB, best of 3): gaussian weights XENO 75.13% vs zlib -9
-  79.46% / lzma 71.76%; uniform random BF16 XENO 216.21% vs zlib 100.03%.
-  v7 is a weight format with no raw-block escape, so it **expands**
-  incompressible input: it is not a general-purpose compressor. Use the XN27
-  auto codec (`bin/xeno.exe`) for arbitrary files.
+- Each 16384-weight block picks the smallest of three encodings: **v7** (fixed
+  4-bit exponent codes), **v7e** (the 16-symbol code stream range-coded with a
+  per-block model) or **raw**. Incompressible input can no longer expand.
+- Measured here (2 MiB, best of 3), gaussian weights: **66.17%** vs zlib -9
+  79.46% / lzma 71.76%, close to the 65.38% BF16 Shannon bound (Codex v2.0,
+  section 4.1). v7 alone is 75.13%. Uniform random BF16: 100.05% (v7 alone:
+  216.21%). `proof.png` bytes: 100.05% (v7: 186.09%).
+- Trade-off, measured: the entropy-coded block decodes at ~0.47 GB/s here versus
+  ~3.8 GB/s for v7, because v7e uses a scalar range coder. `compress_bf16_v7` /
+  `decompress_bf16_v7` keep the fast fixed format when speed matters more.
 - `VectorDB` keeps normalized vectors compressed on disk and materializes them
   for the search pass. The GEMV-on-compressed path is not wired here yet.
 
@@ -34,7 +37,7 @@ Windows. On Linux it compiles the bundled header-only `xeno_cross.h` with gcc on
 first import (AVX2 + OpenMP required), caching the `.so` next to the package or
 in the system temp dir. In the repo it also falls back to `core/`.
 
-Install from the repo: `pip install .` (needs numpy for the tensor API).
+Install from the repo: `pip install ./xeno_py` (needs numpy for the tensor API).
 
 Benchmark (bit-exactness is asserted, ratio is compared to zlib -9 and lzma):
 
