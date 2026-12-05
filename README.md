@@ -34,7 +34,7 @@ Windows. On Linux it compiles the bundled header-only `xeno_cross.h` with gcc on
 first import (AVX2 + OpenMP required), caching the `.so` next to the package or
 in the system temp dir. In the repo it also falls back to `core/`.
 
-Install from the repo: `pip install ./xeno_py` (needs numpy for the tensor API).
+Install from the repo: `pip install .` (needs numpy for the tensor API).
 
 Benchmark (bit-exactness is asserted, ratio is compared to zlib -9 and lzma):
 
