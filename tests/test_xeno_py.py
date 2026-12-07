@@ -78,7 +78,7 @@ def test_vectordb_top1_exact(tmp_path="db.xn16"):
     os.unlink(tmp_path)
 
 def test_public_api():
-    assert xeno_py.__version__ == "0.4.0"
+    assert xeno_py.__version__ == "0.5.0"
     assert callable(xeno_py.save) and callable(xeno_py.load)
 
 def test_bundled_header_matches_core():

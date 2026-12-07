@@ -19,9 +19,13 @@ What it is, honestly:
 - `save` / `load` convert float32 to BF16 first (round-to-nearest-even), so a
   float32 tensor comes back as its BF16 projection, not bit-identical float32.
   That projection is the only loss, and it is the same bijection the C core uses.
-- Each 16384-weight block picks the smallest of three encodings: **v7** (fixed
-  4-bit exponent codes), **v7e** (the 16-symbol code stream range-coded with a
-  per-block model) or **raw**. Incompressible input can no longer expand.
+  For a bit-exact float32 path use `compress_f32` / `decompress_f32`.
+- Each 16384-weight block picks the smallest of four encodings: **v6** (4-lane
+  rANS over the exponent codes), **v7** (fixed 4-bit exponent codes), **v7e**
+  (legacy range-coded stream, decode-only) or **raw**. Incompressible input can
+  no longer expand. v6 matches the range coder's ratio at ~2.6x its decode
+  speed; see `docs/IMPROVEMENTS.md` for the measured numbers and the paper
+  mapping.
 - Measured here (2 MiB, best of 3), gaussian weights: **66.17%** vs zlib -9
   79.46% / lzma 71.76%, close to the 65.38% BF16 Shannon bound (Codex v2.0,
   section 4.1). v7 alone is 75.13%. Uniform random BF16: 100.05% (v7 alone:
@@ -29,8 +33,9 @@ What it is, honestly:
 - Trade-off, measured: the entropy-coded block decodes at ~0.47 GB/s here versus
   ~3.8 GB/s for v7, because v7e uses a scalar range coder. `compress_bf16_v7` /
   `decompress_bf16_v7` keep the fast fixed format when speed matters more.
-- `VectorDB` keeps normalized vectors compressed on disk and materializes them
-  for the search pass. The GEMV-on-compressed path is not wired here yet.
+- `VectorDB` keeps normalized vectors as residual-quantized codes on disk and
+  searches them with exact ADC tables (see `docs/IMPROVEMENTS.md`). The
+  GEMV-on-compressed path is not wired here yet.
 
 The package loads a prebuilt `xeno_core.dll` shipped inside `xeno_py/` on
 Windows. On Linux it compiles the bundled header-only `xeno_cross.h` with gcc on

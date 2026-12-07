@@ -46,6 +46,10 @@ def load():
     lib.xeno_compress_bf16_best.restype = ctypes.c_size_t
     lib.xeno_decompress_bf16_best.argtypes = lib.xeno_decompress_bf16.argtypes
     lib.xeno_decompress_bf16_best.restype = None
+    lib.xeno_compress_f32.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p]
+    lib.xeno_compress_f32.restype = ctypes.c_size_t
+    lib.xeno_decompress_f32.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+    lib.xeno_decompress_f32.restype = None
     return lib
 
 lib = load()
@@ -58,7 +62,8 @@ def _compress(w, fn):
     if n % BLK: w = np.pad(w, (0, BLK - n % BLK)); n = w.size
     nblk = n // BLK
     off = np.zeros(nblk, dtype=np.uint64 if ctypes.sizeof(ctypes.c_size_t) == 8 else np.uint32)
-    out = np.empty(nblk * (24 + BLK // 2 + BLK * 4) + 64, dtype=np.uint8)
+    # worst case per block: v6 header + 5 lane streams + sm plane + exception list
+    out = np.empty(nblk * (4096 + BLK * 6) + 64, dtype=np.uint8)
     csz = int(fn(w.ctypes.data, n, out.ctypes.data, off.ctypes.data))
     return out[:csz].copy(), off[: nblk].astype(np.uint64).tobytes()
 
@@ -84,3 +89,25 @@ def compress_bf16_v7(w):
 
 def decompress_bf16_v7(payload, off_bytes, n):
     return _decompress(payload, off_bytes, n, lib.xeno_decompress_bf16)
+
+F32BLK = 65536
+
+def compress_f32(arr):
+    """Lossless float32 compression (phi32 bijection + delta + byte planes). -> (bytes, offsets)"""
+    import numpy as np
+    a = np.ascontiguousarray(arr, dtype=np.float32).reshape(-1)
+    n = a.size
+    nblk = (n + F32BLK - 1) // F32BLK
+    off = np.zeros(max(nblk, 1), dtype=np.uint64 if ctypes.sizeof(ctypes.c_size_t) == 8 else np.uint32)
+    out = np.empty(nblk * (4096 + 6 * F32BLK) + 64, dtype=np.uint8)
+    csz = int(lib.xeno_compress_f32(a.ctypes.data, n, out.ctypes.data, off.ctypes.data))
+    return out[:csz].copy(), off[:nblk].astype(np.uint64).tobytes()
+
+def decompress_f32(payload, off_bytes, n):
+    """Inverse of compress_f32. n = original element count. Bit-exact."""
+    import numpy as np
+    nblk = max(len(off_bytes) // 8, 1)
+    off = np.frombuffer(off_bytes, dtype=np.uint64)
+    out = np.empty(nblk * F32BLK, dtype=np.float32)
+    lib.xeno_decompress_f32(payload.ctypes.data, off.ctypes.data, n, out.ctypes.data)
+    return out[:n]

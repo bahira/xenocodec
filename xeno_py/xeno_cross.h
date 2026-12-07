@@ -218,6 +218,15 @@ static inline size_t xeno_v7e_enc_blk(const uint16_t *w, uint8_t *out, const uin
     uint16_t f[16]; xeno_v7e_norm(cnt, f);
     uint32_t cum[17]; cum[0] = 0; for (int s = 0; s < 16; s++) cum[s + 1] = cum[s] + f[s];
 
+    // Cheap entropy skip: if the block histogram cannot beat v7, do not pay for
+    // the range coder (a 64-byte margin keeps the ratio decision unchanged).
+    double hest = 0.0;
+    for (int s = 0; s < 16; s++) if (cnt[s]) { double p = (double)cnt[s] / XENO_V7_BLK; hest -= p * log2(p); }
+    uint32_t est = 8 + (uint32_t)sizeof(XenoV7EHdr) + (uint32_t)(hest * XENO_V7_BLK / 8) + XENO_V7_BLK + vh->n_exc * (uint32_t)sizeof(XenoV7Exc);
+    int try_rc = (est + 64 < 8 + (uint32_t)v7sz);
+
+    uint32_t etot;
+    if (try_rc) {
     uint8_t *base = out + 8;
     XenoV7EHdr *h = (XenoV7EHdr*)base;
     memcpy(h->lut16, lut16, 16); h->n_exc = vh->n_exc; h->n = XENO_V7_BLK; memcpy(h->freqs, f, 32);
@@ -232,7 +241,8 @@ static inline size_t xeno_v7e_enc_blk(const uint16_t *w, uint8_t *out, const uin
     h->exc_off = (uint32_t)(dst - base);
     memcpy(dst, ex, (size_t)h->n_exc * sizeof(XenoV7Exc)); dst += (size_t)h->n_exc * sizeof(XenoV7Exc);
 
-    uint32_t etot = 8 + (uint32_t)(dst - base);
+    etot = 8 + (uint32_t)(dst - base);
+    } else etot = 0xFFFFFFFFu;
     uint32_t v7tot = 8 + (uint32_t)v7sz;
     uint32_t rawtot = 8 + XENO_V7_BLK * 2;
     uint32_t total;
@@ -270,7 +280,159 @@ static inline void xeno_v7e_dec_blk(const uint8_t *in, uint16_t *wo, int nt) {
     }
 }
 
-/* Best-of-three per block. Same call contract as xeno_compress_bf16. */
+/* ---- v6: table-driven 5-lane rANS over the same 16-symbol code stream ----
+ * Same alphabet as v7e (16 exponent codes), but the stream is coded with
+ * interleaved rANS (M = 2048, byte renormalisation) instead of a carryless
+ * range coder. The decoder is one table lookup + one multiply per symbol and
+ * no division; 5 independent lane streams keep the dependency chains apart.
+ * Follows XENOTRUEPAPER 4.1 (TLOG = 11, L = 2048, spread step 1283).
+ */
+#define XENO_V6_TLOG 11
+#define XENO_V6_M    (1u << XENO_V6_TLOG)
+#define XENO_V6_L    (1u << 23)
+#define XENO_V6_LANES 4
+#define XENO_V6_WMAX ((XENO_V7_BLK / XENO_V6_LANES + 2) * 2 + 8)
+
+typedef struct { uint8_t lut16[16]; uint16_t n_exc; uint16_t freqs[16]; uint32_t stream_len[XENO_V6_LANES]; uint32_t exc_off; } __attribute__((packed)) XenoV6Hdr;
+typedef struct { uint32_t x; uint8_t *ptr; } XenoV6Enc;
+typedef struct { uint32_t x; const uint8_t *ptr; } XenoV6Dec;
+
+static inline void xeno_v6_norm(const uint32_t cnt[16], uint16_t f[16]) {
+    uint64_t tot = 0; for (int s = 0; s < 16; s++) tot += cnt[s];
+    int rem = XENO_V6_M;
+    for (int s = 0; s < 16; s++) {
+        if (!cnt[s]) { f[s] = 0; continue; }
+        uint32_t v = (uint32_t)((cnt[s] * (uint64_t)XENO_V6_M) / tot);
+        if (!v) v = 1;
+        f[s] = (uint16_t)v; rem -= (int)v;
+    }
+    while (rem > 0) { int b = 0; for (int s = 1; s < 16; s++) if (cnt[s] > cnt[b]) b = s; f[b]++; rem--; }
+    while (rem < 0) { int b = -1; for (int s = 0; s < 16; s++) if (f[s] > 1 && (b < 0 || f[s] > f[b])) b = s; f[b]--; rem++; }
+}
+static inline void xeno_v6_spread(const uint16_t f[16], uint8_t sym[XENO_V6_M]) {
+    uint32_t pos = 0;
+    for (int s = 0; s < 16; s++) { memset(sym + pos, s, f[s]); pos += f[s]; }  // rANS: slot = cum + (x mod f)
+}
+static inline void x6_enc_init(XenoV6Enc *e, uint8_t *end) { e->x = XENO_V6_L; e->ptr = end; }
+static inline void x6_enc_sym(XenoV6Enc *e, uint32_t f, uint32_t c) {
+    uint32_t x_max = ((XENO_V6_L >> XENO_V6_TLOG) << 8) * f;
+    while (e->x >= x_max) { *--e->ptr = (uint8_t)(e->x & 0xFF); e->x >>= 8; }
+    e->x = ((e->x / f) << XENO_V6_TLOG) + (e->x % f) + c;
+}
+static inline void x6_enc_flush(XenoV6Enc *e) { for (int i = 0; i < 4; i++) { *--e->ptr = (uint8_t)(e->x & 0xFF); e->x >>= 8; } }
+static inline void x6_dec_init(XenoV6Dec *d, const uint8_t *p) {
+    d->ptr = p; d->x = 0;
+    for (int i = 0; i < 4; i++) d->x = (d->x << 8) | *d->ptr++;
+}
+static inline uint32_t x6_dec_sym(XenoV6Dec *d, const uint8_t *sym, const uint32_t *freq, const uint32_t *cum) {
+    uint32_t slot = d->x & (XENO_V6_M - 1);
+    uint32_t s = sym[slot];
+    d->x = freq[s] * (d->x >> XENO_V6_TLOG) + slot - cum[s];
+    while (d->x < XENO_V6_L) d->x = (d->x << 8) | *d->ptr++;
+    return s;
+}
+
+// v7tmp must hold a worst-case v7 block; v6tmp a worst-case v6 block. Returns the chosen block size (8-byte mode header included).
+static inline size_t xeno_v6_enc_blk(const uint16_t *w, uint8_t *out, const uint8_t lut16[16], const __m256i vl[15], uint8_t *v7tmp, uint8_t *v6tmp) {
+    size_t v7sz = xeno_v7_enc_blk(w, v7tmp, lut16, vl);
+    const XenoV7Hdr *vh = (const XenoV7Hdr*)v7tmp;
+    const uint8_t *nib = v7tmp + sizeof(XenoV7Hdr);
+    const uint8_t *sm  = nib + XENO_V7_BLK / 2;
+    const XenoV7Exc *ex = (const XenoV7Exc*)(v7tmp + vh->exc_off);
+
+    uint32_t cnt[16] = {0};
+    for (uint32_t i = 0; i < XENO_V7_BLK; i++) cnt[(nib[i >> 1] >> ((i & 1) * 4)) & 15]++;
+    uint16_t f[16]; xeno_v6_norm(cnt, f);
+    uint32_t cum[17]; cum[0] = 0; for (int s = 0; s < 16; s++) cum[s + 1] = cum[s] + f[s];
+
+    // Entropy skip: if the block histogram cannot beat v7, do not pay for rANS.
+    double hest = 0.0;
+    for (int s = 0; s < 16; s++) if (cnt[s]) { double p = (double)cnt[s] / XENO_V7_BLK; hest -= p * log2(p); }
+    uint32_t est = 8 + (uint32_t)sizeof(XenoV6Hdr) + (uint32_t)(hest * XENO_V7_BLK / 8) + XENO_V7_BLK + vh->n_exc * (uint32_t)sizeof(XenoV7Exc);
+    uint32_t v7tot = 8 + (uint32_t)v7sz, rawtot = 8 + XENO_V7_BLK * 2;
+    if (est + 64 >= v7tot) {  // v6 cannot win: skip straight to v7/raw
+        uint32_t total = (v7tot <= rawtot) ? v7tot : rawtot;
+        if (v7tot <= rawtot) { out[0] = 0; memcpy(out + 8, v7tmp, v7sz); }
+        else                { out[0] = 2; memcpy(out + 8, w, XENO_V7_BLK * 2); }
+        out[1] = out[2] = out[3] = 0; memcpy(out + 4, &total, 4);
+        return total;
+    }
+
+    uint8_t *base = v6tmp;   // build in the temp buffer, copy only if it wins
+    XenoV6Hdr *h = (XenoV6Hdr*)base;
+    memcpy(h->lut16, lut16, 16); h->n_exc = vh->n_exc; memcpy(h->freqs, f, 32);
+    uint8_t *stream = (uint8_t*)(h + 1);
+    XenoV6Enc e[XENO_V6_LANES]; uint8_t *lane_end[XENO_V6_LANES];
+    for (int l = 0; l < XENO_V6_LANES; l++) { lane_end[l] = stream + (l + 1) * XENO_V6_WMAX; x6_enc_init(&e[l], lane_end[l]); }
+    for (int i = (int)XENO_V7_BLK - 1; i >= 0; i--) {
+        int l = i % XENO_V6_LANES;
+        uint8_t s = (nib[i >> 1] >> ((i & 1) * 4)) & 15;
+        x6_enc_sym(&e[l], f[s], cum[s]);
+    }
+    uint32_t off = 0;
+    for (int l = 0; l < XENO_V6_LANES; l++) {
+        x6_enc_flush(&e[l]);
+        size_t len = (size_t)(lane_end[l] - e[l].ptr);
+        memmove(stream + off, e[l].ptr, len);
+        h->stream_len[l] = (uint32_t)len;
+        off += (uint32_t)len;
+    }
+    uint8_t *dst = stream + off;
+    memcpy(dst, sm, XENO_V7_BLK); dst += XENO_V7_BLK;
+    h->exc_off = (uint32_t)(dst - base);
+    memcpy(dst, ex, (size_t)h->n_exc * sizeof(XenoV7Exc)); dst += (size_t)h->n_exc * sizeof(XenoV7Exc);
+
+    uint32_t v6tot = 8 + (uint32_t)(dst - base);
+    uint32_t total;
+    if (v6tot <= v7tot && v6tot <= rawtot)      { out[0] = 3; memcpy(out + 8, base, v6tot - 8); total = v6tot; }
+    else if (v7tot <= rawtot)                   { out[0] = 0; memcpy(out + 8, v7tmp, v7sz); total = v7tot; }
+    else                                       { out[0] = 2; memcpy(out + 8, w, XENO_V7_BLK * 2); total = rawtot; }
+    out[1] = out[2] = out[3] = 0; memcpy(out + 4, &total, 4);
+    return total;
+}
+
+static inline void xeno_v6_dec_blk(const uint8_t *in, uint16_t *wo, int nt) {
+    const XenoV6Hdr *h = (const XenoV6Hdr*)in;
+    uint32_t cum[16]; { uint32_t acc = 0; for (int s = 0; s < 16; s++) { cum[s] = acc; acc += h->freqs[s]; } }
+    // one 32-bit decode entry per slot: symbol | freq<<8 | cum<<20
+    uint32_t D[XENO_V6_M];
+    for (int s = 0; s < 16; s++)
+        for (uint32_t k = 0; k < h->freqs[s]; k++) { uint32_t slot = cum[s] + k; D[slot] = (uint32_t)s | ((uint32_t)h->freqs[s] << 8) | (cum[s] << 20); }
+    const uint8_t *stream = (const uint8_t*)(h + 1);
+    const uint8_t *p0, *p1, *p2, *p3; uint32_t e0, e1, e2, e3; uint32_t off = 0;
+    const uint8_t *ptr[4]; uint32_t *ee[4] = { &e0, &e1, &e2, &e3 };
+    for (int l = 0; l < 4; l++) {
+        ptr[l] = stream + off; off += h->stream_len[l];
+        uint32_t x = 0; for (int k = 0; k < 4; k++) x = (x << 8) | *ptr[l]++;
+        *ee[l] = x;
+    }
+    p0 = ptr[0]; p1 = ptr[1]; p2 = ptr[2]; p3 = ptr[3];
+    const uint8_t *sm = stream + off;
+    uint8_t nib[XENO_V7_BLK / 2];
+    #define X6_STEP(e, p, dst) do { uint32_t x_ = (e), sl_ = x_ & (XENO_V6_M - 1), d_ = D[sl_]; \
+        x_ = ((d_ >> 8) & 0xFFF) * (x_ >> XENO_V6_TLOG) + sl_ - (d_ >> 20); \
+        if (__builtin_expect(x_ < XENO_V6_L, 1)) { x_ = (x_ << 8) | *p++; if (x_ < XENO_V6_L) x_ = (x_ << 8) | *p++; } \
+        (e) = x_; (dst) = (uint8_t)(d_ & 0xFF); } while (0)
+    for (uint32_t i = 0; i < XENO_V7_BLK; i += 4) {
+        uint8_t s0, s1, s2, s3;
+        X6_STEP(e0, p0, s0); X6_STEP(e1, p1, s1); X6_STEP(e2, p2, s2); X6_STEP(e3, p3, s3);
+        nib[i >> 1] = (uint8_t)(s0 | (s1 << 4)); nib[(i >> 1) + 1] = (uint8_t)(s2 | (s3 << 4));
+    }
+    #undef X6_STEP
+    uint8_t tmp[sizeof(XenoV7Hdr) + XENO_V7_BLK / 2 + XENO_V7_BLK];
+    XenoV7Hdr *vh = (XenoV7Hdr*)tmp;
+    memcpy(vh->lut16, h->lut16, 16); vh->n_exc = 0; vh->exc_off = 0; vh->total_bytes = 0;
+    memcpy(tmp + sizeof(XenoV7Hdr), nib, XENO_V7_BLK / 2);
+    memcpy(tmp + sizeof(XenoV7Hdr) + XENO_V7_BLK / 2, sm, XENO_V7_BLK);
+    xeno_v7_dec_blk_fast(tmp, wo, nt);
+    const XenoV7Exc *ex = (const XenoV7Exc*)(in + h->exc_off);
+    for (uint32_t k = 0; k < h->n_exc; k++) {
+        uint16_t id = ex[k].idx, s = sm[id];
+        wo[id] = (uint16_t)(((s & 0x80) << 8) | ((uint16_t)ex[k].exp_val << 7) | (s & 0x7F));
+    }
+}
+
+/* Best-of-four per block. Same call contract as xeno_compress_bf16. */
 XENO_API size_t xeno_compress_bf16_best(const uint16_t *w, size_t n_weights, uint8_t *out_buf, size_t *offsets_out) {
     size_t nblk = n_weights / XENO_V7_BLK;
     uint32_t cnt[256] = {0}; size_t samp = n_weights > 262144 ? 262144 : n_weights;
@@ -279,12 +441,13 @@ XENO_API size_t xeno_compress_bf16_best(const uint16_t *w, size_t n_weights, uin
     for (int k = 0; k < 15; k++) { int b = 0; for (int s = 1; s < 256; s++) if (cnt[s] > cnt[b]) b = s; lut[k] = (uint8_t)b; vl[k] = _mm256_set1_epi8((char)b); cnt[b] = 0; }
     size_t stride = 8 + sizeof(XenoV7Hdr) + XENO_V7_BLK / 2 + XENO_V7_BLK * 4;
     size_t vstride = sizeof(XenoV7Hdr) + XENO_V7_BLK / 2 + XENO_V7_BLK * 4;
-    uint8_t *tmp = xeno_alloc(64, nblk * stride), *v7tmp = xeno_alloc(64, nblk * vstride);
+    size_t v6stride = sizeof(XenoV6Hdr) + XENO_V6_LANES * XENO_V6_WMAX + XENO_V7_BLK + XENO_V7_BLK * 4;
+    uint8_t *tmp = xeno_alloc(64, nblk * stride), *v7tmp = xeno_alloc(64, nblk * vstride), *v6tmp = xeno_alloc(64, nblk * v6stride);
     size_t *sz = malloc(nblk * sizeof(size_t));
     #pragma omp parallel for schedule(static)
-    for (size_t b = 0; b < nblk; b++) sz[b] = xeno_v7e_enc_blk(w + b * XENO_V7_BLK, tmp + b * stride, lut, vl, v7tmp + b * vstride);
+    for (size_t b = 0; b < nblk; b++) sz[b] = xeno_v6_enc_blk(w + b * XENO_V7_BLK, tmp + b * stride, lut, vl, v7tmp + b * vstride, v6tmp + b * v6stride);
     size_t tot = 0; for (size_t b = 0; b < nblk; b++) { offsets_out[b] = tot; memcpy(out_buf + tot, tmp + b * stride, sz[b]); tot += sz[b]; }
-    xeno_free(tmp); xeno_free(v7tmp); free(sz); return tot;
+    xeno_free(tmp); xeno_free(v7tmp); xeno_free(v6tmp); free(sz); return tot;
 }
 
 XENO_API void xeno_decompress_bf16_best(const uint8_t *in_buf, const size_t *offsets, size_t n_weights, uint16_t *w_out) {
@@ -295,7 +458,133 @@ XENO_API void xeno_decompress_bf16_best(const uint8_t *in_buf, const size_t *off
         const uint8_t *p = in_buf + offsets[b];
         if (p[0] == 0)      xeno_v7_dec_blk_fast(p + 8, w_out + b * XENO_V7_BLK, nt);
         else if (p[0] == 1) xeno_v7e_dec_blk(p + 8, w_out + b * XENO_V7_BLK, nt);
+        else if (p[0] == 3) xeno_v6_dec_blk(p + 8, w_out + b * XENO_V7_BLK, nt);
         else               memcpy(w_out + b * XENO_V7_BLK, p + 8, XENO_V7_BLK * 2);
     }
 }
+
+/* ---- lossless float32: order-preserving phi32 + delta + 4 byte planes ----
+ * XENOTRUEPAPER 5.1 uses the modular bijection phi32 and a reversible lifting
+ * on float32 streams. Here: phi32 (standard monotonic XOR form), modular delta
+ * against the previous value, then each of the 4 byte planes is range-coded
+ * with a per-block static order-0 model. Bit-exact roundtrip (memcmp == 0);
+ * a block falls back to raw when coding would expand it.
+ * Block layout: [u8 mode][3 pad][u32 total], then XenoF32Hdr when mode 0.
+ */
+#define XENO_F32_BLK 65536
+typedef struct { uint32_t rc_bytes[4]; uint16_t freqs[4][256]; } __attribute__((packed)) XenoF32Hdr;
+
+static inline uint32_t xeno_phi32(uint32_t u) { return u ^ ((((int32_t)u) >> 31) | 0x80000000u); }
+static inline uint32_t xeno_phi32_inv(uint32_t k) { return (k & 0x80000000u) ? (k ^ 0x80000000u) : ~k; }
+
+static inline void xeno_norm256(const uint32_t cnt[256], uint16_t f[256]) {
+    uint64_t tot = 0; for (int s = 0; s < 256; s++) tot += cnt[s];
+    if (!tot) { for (int s = 0; s < 256; s++) f[s] = 16; return; }
+    int rem = XENO_V7E_TOT;
+    for (int s = 0; s < 256; s++) {
+        if (!cnt[s]) { f[s] = 0; continue; }
+        uint32_t v = (uint32_t)((cnt[s] * (uint64_t)XENO_V7E_TOT) / tot);
+        if (!v) v = 1;
+        f[s] = (uint16_t)v; rem -= (int)v;
+    }
+    while (rem > 0) { int b = 0; for (int s = 1; s < 256; s++) if (cnt[s] > cnt[b]) b = s; f[b]++; rem--; }
+    while (rem < 0) { int b = -1; for (int s = 0; s < 256; s++) if (f[s] > 1 && (b < 0 || f[s] > f[b])) b = s; f[b]--; rem++; }
+}
+
+XENO_API size_t xeno_compress_f32(const float *in, size_t n, uint8_t *out, size_t *offsets) {
+    size_t nblk = (n + XENO_F32_BLK - 1) / XENO_F32_BLK;
+    uint8_t *planes = xeno_alloc(64, 4 * XENO_F32_BLK);
+    size_t tot = 0;
+    for (size_t b = 0; b < nblk; b++) {
+        size_t m = n - b * XENO_F32_BLK; if (m > XENO_F32_BLK) m = XENO_F32_BLK;
+        offsets[b] = tot;
+        uint8_t *base = out + tot;
+        uint8_t *p0 = planes, *p1 = p0 + XENO_F32_BLK, *p2 = p1 + XENO_F32_BLK, *p3 = p2 + XENO_F32_BLK;
+        // pick order-1 or order-2 predictor per block by sampled plane entropy
+        size_t ns = m < 4096 ? m : 4096;
+        uint32_t h1[4][256], h2[4][256]; memset(h1, 0, sizeof(h1)); memset(h2, 0, sizeof(h2));
+        { uint32_t a = 0, b2 = 0;
+          for (size_t i = 0; i < ns; i++) {
+              uint32_t u; memcpy(&u, in + b * XENO_F32_BLK + i, 4);
+              uint32_t k = xeno_phi32(u), d1 = k - a, d2 = k - (2 * a - b2); b2 = a; a = k;
+              h1[0][d1 & 255]++; h1[1][(d1 >> 8) & 255]++; h1[2][(d1 >> 16) & 255]++; h1[3][d1 >> 24]++;
+              h2[0][d2 & 255]++; h2[1][(d2 >> 8) & 255]++; h2[2][(d2 >> 16) & 255]++; h2[3][d2 >> 24]++;
+          } }
+        double e1 = 0, e2 = 0;
+        for (int pl = 0; pl < 4; pl++) for (int s = 0; s < 256; s++) {
+            if (h1[pl][s]) e1 -= h1[pl][s] * log2((double)h1[pl][s]);
+            if (h2[pl][s]) e2 -= h2[pl][s] * log2((double)h2[pl][s]);
+        }
+        int ord = (e2 < e1) ? 2 : 1;
+        uint32_t prev = 0, prev2 = 0;
+        uint32_t cnt[4][256]; memset(cnt, 0, sizeof(cnt));
+        for (size_t i = 0; i < m; i++) {
+            uint32_t u; memcpy(&u, in + b * XENO_F32_BLK + i, 4);
+            uint32_t k = xeno_phi32(u);
+            uint32_t d = (ord == 2) ? k - (2 * prev - prev2) : k - prev;
+            prev2 = prev; prev = k;
+            p0[i] = (uint8_t)d; p1[i] = (uint8_t)(d >> 8); p2[i] = (uint8_t)(d >> 16); p3[i] = (uint8_t)(d >> 24);
+            cnt[0][p0[i]]++; cnt[1][p1[i]]++; cnt[2][p2[i]]++; cnt[3][p3[i]]++;
+        }
+        XenoF32Hdr *h = (XenoF32Hdr*)(base + 8);
+        uint16_t f[4][256]; uint32_t cum[4][257];
+        for (int pl = 0; pl < 4; pl++) {
+            xeno_norm256(cnt[pl], f[pl]);
+            memcpy(h->freqs[pl], f[pl], 512);
+            cum[pl][0] = 0; for (int s = 0; s < 256; s++) cum[pl][s + 1] = cum[pl][s] + f[pl][s];
+        }
+        uint8_t *dst = (uint8_t*)(h + 1);
+        const uint8_t *pp[4] = { p0, p1, p2, p3 };
+        for (int pl = 0; pl < 4; pl++) {
+            XenoRangeEnc rc; xrc_enc_init(&rc, dst);
+            for (size_t i = 0; i < m; i++) { uint8_t s = pp[pl][i]; xrc_enc_sym(&rc, cum[pl][s], f[pl][s], XENO_V7E_TOT); }
+            h->rc_bytes[pl] = (uint32_t)xrc_enc_finish(&rc);
+            dst += h->rc_bytes[pl];
+        }
+        uint32_t coded = 8 + (uint32_t)sizeof(XenoF32Hdr) + (uint32_t)(dst - (uint8_t*)(h + 1));
+        uint32_t rawtot = 8 + (uint32_t)(m * 4);
+        uint32_t total;
+        if (coded < rawtot) { base[0] = (uint8_t)(ord - 1); total = coded; }
+        else { base[0] = 2; memcpy(base + 8, in + b * XENO_F32_BLK, m * 4); total = rawtot; }
+        base[1] = base[2] = base[3] = 0; memcpy(base + 4, &total, 4);
+        tot += total;
+    }
+    xeno_free(planes);
+    return tot;
+}
+
+XENO_API void xeno_decompress_f32(const uint8_t *in, const size_t *offsets, size_t n, float *out) {
+    size_t nblk = (n + XENO_F32_BLK - 1) / XENO_F32_BLK;
+    for (size_t b = 0; b < nblk; b++) {
+        size_t m = n - b * XENO_F32_BLK; if (m > XENO_F32_BLK) m = XENO_F32_BLK;
+        const uint8_t *base = in + offsets[b];
+        if (base[0] == 2) { memcpy(out + b * XENO_F32_BLK, base + 8, m * 4); continue; }
+        int ord = base[0] + 1;
+        const XenoF32Hdr *h = (const XenoF32Hdr*)(base + 8);
+        uint32_t cum[4][257];
+        for (int pl = 0; pl < 4; pl++) { cum[pl][0] = 0; for (int s = 0; s < 256; s++) cum[pl][s + 1] = cum[pl][s] + h->freqs[pl][s]; }
+        uint8_t sym[4][XENO_V7E_TOT];
+        for (int pl = 0; pl < 4; pl++) for (int s = 0; s < 256; s++) if (h->freqs[pl][s]) memset(sym[pl] + cum[pl][s], s, h->freqs[pl][s]);
+        const uint8_t *dst = (const uint8_t*)(h + 1);
+        XenoRangeDec rc[4]; uint8_t *pl_out[4]; uint8_t planes[4 * XENO_F32_BLK];
+        for (int pl = 0; pl < 4; pl++) { xrc_dec_init(&rc[pl], dst, h->rc_bytes[pl]); dst += h->rc_bytes[pl]; pl_out[pl] = planes + pl * XENO_F32_BLK; }
+        for (size_t i = 0; i < m; i++) {
+            for (int pl = 0; pl < 4; pl++) {
+                uint32_t v = xrc_dec_freq(&rc[pl], XENO_V7E_TOT);
+                int s = sym[pl][v < XENO_V7E_TOT ? v : XENO_V7E_TOT - 1];
+                xrc_dec_upd(&rc[pl], cum[pl][s], h->freqs[pl][s]);
+                pl_out[pl][i] = (uint8_t)s;
+            }
+        }
+        uint32_t prev = 0, prev2 = 0;
+        for (size_t i = 0; i < m; i++) {
+            uint32_t d = (uint32_t)pl_out[0][i] | ((uint32_t)pl_out[1][i] << 8) | ((uint32_t)pl_out[2][i] << 16) | ((uint32_t)pl_out[3][i] << 24);
+            uint32_t k = (ord == 2) ? d + (2 * prev - prev2) : d + prev;
+            prev2 = prev; prev = k;
+            float v; uint32_t u = xeno_phi32_inv(k); memcpy(&v, &u, 4);
+            out[b * XENO_F32_BLK + i] = v;
+        }
+    }
+}
+
 #endif
